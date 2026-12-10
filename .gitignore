@@ -1,0 +1,19 @@
+# data (MicroLens license forbids redistribution) and generated artifacts
+data/
+SODA/
+results/
+logs/
+ckpt/
+backup/
+*.pth
+*.pt
+*.npz
+*.parquet
+*.tar*
+swanlog/
+__pycache__/
+.venv/
+.DS_Store
+*.json.bak
+key.json
+docs/

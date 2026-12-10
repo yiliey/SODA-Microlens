@@ -1,0 +1,11 @@
+torch>=2.6
+transformers>=4.40
+pandas
+pyarrow
+numpy
+scikit-learn
+lightgbm
+sentence-transformers
+tqdm
+matplotlib
+swanlab
