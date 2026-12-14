@@ -6,6 +6,7 @@ For every valid/test query we build up to M candidates from several recall chann
   pop_new   : most-clicked UNSEEN items in the previous 1 hour (30)
   pop_new_L1: most-clicked UNSEEN items in the previous 6 hours, inside the user's top-3 first-code regions (20)
   region_new: UNSEEN items inside the top-5 two-code regions, closest to the user vector (20)
+  user_new  : UNSEEN items over the whole catalogue, highest cosine to the user vector (20)
   <extra>   : top-30 of other recall models (e.g. SASRec, hybrid two-tower), from --extra_cands
               "name:dir,name:dir" where dir holds {valid,test}_top50.npz written by scripts/baselines_seq.py
 and compute one feature vector per (query, candidate). Label = candidate is the clicked item.
@@ -19,14 +20,15 @@ from utils import *
 from trainer import Trainer
 from popularity import HourlyPop
 from eval_dirA import first_distinct
+from contrastive import score_items, user_space_item_vectors
 import time as _time
 
 FEATS = ['beam_rank', 'l1_rank', 'l2_rank',                       # generative model
          'pop_1h', 'pop_6h', 'pop_24h', 'pop_total', 'pop_1h_rel', 'age_h',   # popularity / freshness
          'seen',                                                  # had training interactions
-         'd_user', 'd_last', 'd_hist',                            # content / user-vector distances
+         'd_user', 'cos_user', 'd_last', 'd_hist',                # content / user-vector distances
          'in_hist', 'hist_len']
-CH = [('pop_all', 50), ('pop_new', 30), ('pop_new_L1', 20), ('region_new', 20)]
+CH = [('pop_all', 50), ('pop_new', 30), ('pop_new_L1', 20), ('region_new', 20), ('user_new', 20)]
 
 
 def topk_items(score, k):
@@ -54,7 +56,10 @@ def main():
     code_hash[0] = -1
     order = code_hash.argsort(); sorted_hash = code_hash[order]
     with torch.no_grad():
-        Z = tr.token_model.encoder(torch.tensor(tr.item_dataset.embeddings, dtype=torch.float32, device=dev))
+        embs = torch.tensor(tr.item_dataset.embeddings, dtype=torch.float32, device=dev)
+        Z = tr.token_model.encoder(embs)
+    Zu, has_head = user_space_item_vectors(args.finetune_rec_ckpt, embs, Z, dev)   # scored against the user vector
+    print(f"user-vector item side: {'trained item head' if has_head else 'tokenizer encoder (frozen)'}")
     text = pd.read_parquet(os.path.join(args.inter_path, 'item_text.parquet')).sort_values('item_id')
     seen = torch.zeros(N1, dtype=torch.bool, device=dev)
     seen[1:] = torch.tensor(text[args.seen_col].values.astype(bool), device=dev)
@@ -111,13 +116,14 @@ def main():
                 m = exp_mask.unsqueeze(-1).float()
                 u = tr.rec_model.mlp_layers((enc * m).sum(1) / m.sum(1).clamp(min=1e-9))
                 hm = (history_idx > 0).float().unsqueeze(-1)
-                d_u = torch.cdist(u, Z) ** 2
+                d_u = torch.cdist(u, Zu) ** 2
+                cos_u = score_items(u, Zu, 'cos')
                 d_last = torch.cdist(Z[history_idx[:, -1]], Z) ** 2
                 d_hist = torch.cdist((Z[history_idx] * hm).sum(1) / hm.sum(1).clamp(min=1), Z) ** 2
                 in_hist = torch.zeros(B, N1, device=dev).scatter_(1, history_idx, 1.0)
                 hlen = (history_idx > 0).sum(1, keepdim=True).float().expand(B, N1)
                 dense = [r_full, r1, r2, p1, p6, p24, ptot, p1rel, age,
-                         seen[None].float().expand(B, N1), d_u, d_last, d_hist, in_hist, hlen]
+                         seen[None].float().expand(B, N1), d_u, cos_u, d_last, d_hist, in_hist, hlen]
                 extra_parts = []
                 for nm, tops in extras:
                     t50 = tops[split][off - B:off].to(dev)                  # off already advanced by B
@@ -138,6 +144,7 @@ def main():
                     'pop_new': p1.masked_fill((p1 <= 0) | ~unseen_ok, ninf),
                     'pop_new_L1': p6.masked_fill((p6 <= 0) | ~unseen_ok | ~cand1, ninf),
                     'region_new': (-d_u).masked_fill(~unseen_ok | ~cand2, ninf),
+                    'user_new': cos_u.masked_fill(~unseen_ok, ninf),
                 }
                 parts = [beam_items] + [topk_items(chans[name].index_fill(1, torch.tensor([0], device=dev), ninf), k)
                                         for name, k in CH] + extra_parts

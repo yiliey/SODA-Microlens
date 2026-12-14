@@ -10,6 +10,6 @@ git clone -q https://github.com/freyasa/SODA "$DST"
 cd "$DST"
 git checkout -q "$UPSTREAM_COMMIT"
 git apply "$HERE/patches/soda_modifications.patch"   # changes to finetune.py, train.py, trainer.py, utils.py, models/tiger.py
-cp "$HERE"/soda_ext/*.py .                             # direction A, candidate dump, popularity, eval-only script
+cp "$HERE"/soda_ext/*.py .                             # direction A, candidate dump, popularity, eval-only, contrastive/item head, latency
 cp "$HERE"/soda_ext/models/*.py models/                # constrained beam search (code trie)
 echo "SODA tree ready in $DST"

@@ -55,10 +55,10 @@ index faa86b8..481dd45 100644
 +    else:
 +        trainer.train()
 diff --git a/trainer.py b/trainer.py
-index cb6dbeb..ebafa20 100644
+index cb6dbeb..b52bf0e 100644
 --- a/trainer.py
 +++ b/trainer.py
-@@ -8,9 +8,12 @@ from tqdm import tqdm
+@@ -8,9 +8,13 @@ from tqdm import tqdm
  import hashlib
  import math
  import os
@@ -67,11 +67,12 @@ index cb6dbeb..ebafa20 100644
  from models.rqvae import RQVAE
  from models.tiger import TIGER
 +from models.constrained import CodeTrie, TrieLogitsProcessor
++from contrastive import HardNegSampler, ItemHead, contrastive_loss, user_vectors, score_items
 +from transformers import LogitsProcessorList
  
  from data.datasets import GenRecDataset
  from data.dataloader import GenRecDataLoader
-@@ -292,6 +295,9 @@ class Trainer(object):
+@@ -292,6 +296,9 @@ class Trainer(object):
              self.code2item['[0, 0, 0]'] = 0
              self.codes[0] = torch.tensor([0, 0, 0], dtype=torch.long).to(self.args.device)
  
@@ -81,8 +82,118 @@ index cb6dbeb..ebafa20 100644
      def train_token_epoch(self, epoch):
          self.token_model.train()
          self.rec_model.eval()
-@@ -499,7 +505,7 @@ class Trainer(object):
+@@ -459,6 +466,7 @@ class Trainer(object):
+     def finetune_rec_epoch(self):
+         self.rec_model.train()
+         total_rec_loss = 0
++        total_con_loss, total_con_acc = 0.0, 0.0
  
+         for param in self.rec_model.parameters():
+             param.requires_grad = True
+@@ -484,22 +492,108 @@ class Trainer(object):
+ 
+ 
+             rec_loss = self.compute_rec_loss(rec_output, 0, 0, 0, 0)
+-
++            if self.args.con_weight > 0:                       # project addition: in-region contrastive loss
++                item_fn = (lambda idx: self.item_head(self.emb_all[idx])) if self.args.item_head else None
++                con_loss, con_acc = contrastive_loss(token_input, target_idx, self.Z_all, self.hard_sampler,
++                                                     self.args.con_hard_k, self.args.con_tau, item_fn)
++                rec_loss = rec_loss + self.args.con_weight * con_loss
++                total_con_loss += con_loss.item(); total_con_acc += con_acc.item()
++
++            if self.args.con_weight > 0 and self.args.item_head:
++                self.head_optimizer.zero_grad()
+             rec_loss.backward()
+             torch.nn.utils.clip_grad_norm_(self.rec_model.parameters(), 1.0)
+             self.rec_optimizer.step()
+             self.rec_scheduler.step()
++            if self.args.con_weight > 0 and self.args.item_head:
++                self.head_optimizer.step()
+ 
+             total_rec_loss += rec_loss.item()
+ 
+         total_rec_loss /= len(self.train_dataloader)
++        if self.args.con_weight > 0:
++            print(f"          contrastive loss {total_con_loss / len(self.train_dataloader):.4f}  "
++                  f"in-candidate acc {total_con_acc / len(self.train_dataloader):.4f}")
+ 
+         return total_rec_loss
+ 
+ 
++    @torch.no_grad()
++    def refresh_item_vectors(self):
++        self.token_model.eval()
++        embs = torch.tensor(self.item_dataset.embeddings, dtype=torch.float32, device=self.args.device)
++        self.Z_all = self.token_model.encoder(embs).detach()
++
++    def setup_contrastive(self):
++        """Fixed item vectors z and the hard-negative sampler (project addition). Call after generate_code()."""
++        self.token_model.eval()
++        with torch.no_grad():
++            embs = torch.tensor(self.item_dataset.embeddings, dtype=torch.float32, device=self.args.device)
++            self.Z_all = self.token_model.encoder(embs).detach()           # (N+1, e_dim), row 0 = padding
++        text = pd.read_parquet(os.path.join(self.args.inter_path, 'item_text.parquet')).sort_values('item_id')
++        seen = torch.zeros(len(self.Z_all), dtype=torch.bool, device=self.args.device)
++        seen[1:] = torch.tensor(text[self.args.seen_col].values.astype(bool), device=self.args.device)
++        self.seen = seen
++        self.hard_sampler = HardNegSampler(self.codes, seen, self.args.vocab_size)
++        self.emb_all = embs
++        if self.args.item_head:
++            self.item_head = ItemHead(embs.shape[1], self.Z_all.shape[1]).to(self.args.device)
++            self.head_optimizer = torch.optim.Adam(self.item_head.parameters(), lr=self.args.item_head_lr)
++            print(f"[contrastive] trainable item head {embs.shape[1]} -> {self.Z_all.shape[1]}, lr {self.args.item_head_lr}")
++        print(f"[contrastive] weight={self.args.con_weight} tau={self.args.con_tau} hard_k={self.args.con_hard_k} "
++              f"seen items={int(seen.sum())}  prefix groups={len(self.hard_sampler.uniq)}")
++
++    @torch.no_grad()
++    def user_retrieval_eval(self, dataloader, kinds=('cos', 'l2')):
++        """Rank ALL items by the user vector alone; per-group Recall@10/20 (project addition)."""
++        self.rec_model.eval()
++        ncol = self.codes.shape[1]
++        ranks = {k: [] for k in kinds}
++        Z_eval = self.Z_all
++        if getattr(self.args, 'item_head', False) and hasattr(self, 'item_head'):
++            self.item_head.eval()
++            Z_eval = self.item_head(self.emb_all)
++            self.item_head.train()
++        for batch in dataloader:
++            history_idx, _, target_idx, _, _, exp_mask, B, max_len, _ = self.process_batch(batch)
++            hist = self.codes[history_idx].reshape(B, max_len * ncol)
++            u = user_vectors(self.rec_model, hist, exp_mask)
++            m = (history_idx > 0).unsqueeze(-1).float()
++            u_hist = (self.item_embs[history_idx] * m).sum(1) / m.sum(1).clamp(min=1e-9)
++            for kind in kinds:
++                if kind == 'hist':        # item-to-item: mean of history x_q vs all x_q (what cf_loss aligns)
++                    sc = score_items(u_hist, self.item_embs, 'cos')
++                else:                     # SODA user vector vs item vectors (encoder outputs, or item head)
++                    sc = score_items(u, Z_eval, kind)
++                sc[:, 0] = -float('inf')
++                top = sc.topk(20, 1).indices
++                hit = top == target_idx[:, None]
++                ranks[kind].append(torch.where(hit.any(1), hit.float().argmax(1) + 1, torch.zeros_like(target_idx)).cpu())
++        n = sum(len(r) for r in ranks[kinds[0]])
++        groups = load_eval_groups(dataloader.dataset.inter_path, n)
++        out = {}
++        for kind in kinds:
++            r = torch.cat(ranks[kind]).numpy()
++            for g in ['all', 'new', 'cold', 'hot']:
++                m = np.ones(n, bool) if g == 'all' else (groups == g if groups is not None else None)
++                if m is None or not m.any():
++                    continue
++                out[f'{kind}/{g}/R@10'] = float(((r[m] > 0) & (r[m] <= 10)).mean())
++                out[f'{kind}/{g}/R@20'] = float(((r[m] > 0) & (r[m] <= 20)).mean())
++        return out
++
++    def save_rec_epoch(self, epoch):
++        """Save the recommender every epoch (contrastive runs: selection is done offline on validation)."""
++        path = os.path.join('ckpt', self.args.now)
++        os.makedirs(path, exist_ok=True)
++        torch.save({'args': self.args, 'epoch': epoch, 'state_dict': self.rec_model.state_dict(),
++                    'item_head': self.item_head.state_dict() if hasattr(self, 'item_head') else None},
++                   os.path.join(path, f'conft_epoch{epoch}_rec.pth'), pickle_protocol=4)
++
++
      def train_epoch(self, epoch):
  
 -        if epoch % self.args.cycle == 0:
@@ -90,7 +201,33 @@ index cb6dbeb..ebafa20 100644
              print("Training token model")
              token_loss, rec_loss, loss_recon, rq_loss, kl_loss, cf_loss = self.train_token_epoch(epoch)
              self.generate_code()
-@@ -557,12 +563,41 @@ class Trainer(object):
+@@ -524,6 +618,14 @@ class Trainer(object):
+         token_ckpt, rec_ckpt = None, None
+ 
+         self.generate_code()
++        if self.args.con_weight > 0 or self.args.con_eval:
++            self.setup_contrastive()
++        if self.args.con_eval:
++            path = os.path.join('ckpt', self.args.now); os.makedirs(path, exist_ok=True)
++            torch.save({'args': self.args, 'state_dict': self.token_model.state_dict()},
++                       os.path.join(path, 'conft_token.pth'), pickle_protocol=4)   # tokenizer is frozen: save once
++            print("          [user retrieval] valid before training:", json.dumps(
++                {k: round(v, 4) for k, v in self.user_retrieval_eval(self.validation_dataloader).items()}))
+ 
+         for epoch in range(self.args.epochs):
+             print("\n", f"Epoch {epoch} starts")
+@@ -532,6 +634,10 @@ class Trainer(object):
+             rec_loss = self.finetune_rec_epoch()
+ 
+             wandb.log({'finetune_rec_loss': rec_loss}, step=get_global_step())
++            if self.args.con_eval:
++                print(f"          [user retrieval] valid epoch {epoch}:", json.dumps(
++                    {k: round(v, 4) for k, v in self.user_retrieval_eval(self.validation_dataloader).items()}))
++                self.save_rec_epoch(epoch)
+ 
+             avg_validation_recalls, avg_validation_ndcgs = self.finetune_evaluate(self.validation_dataloader)
+             print(f"          Validation Metrics:")
+@@ -557,12 +663,41 @@ class Trainer(object):
                  break
  
  
@@ -132,7 +269,7 @@ index cb6dbeb..ebafa20 100644
  
          with torch.no_grad():
              for batch in dataloader:
-@@ -580,7 +615,7 @@ class Trainer(object):
+@@ -580,7 +715,7 @@ class Trainer(object):
  
                  history_indices, target_indices = self.reverse_sequence(partial_history_indices, target_indices, batch_size, max_len, attention_mask_flatten)
  
@@ -141,7 +278,7 @@ index cb6dbeb..ebafa20 100644
  
                  preds = preds[:, 1:]  # Exclude the start token
                  preds = preds.reshape(history_indices.shape[0], self.args.beam_size, -1)  # Reshape to (batch_size, beam_size, seq_len)
-@@ -590,6 +625,11 @@ class Trainer(object):
+@@ -590,6 +725,11 @@ class Trainer(object):
                  else:
                      pos_index = calculate_pos_index_with_collision_weight(preds, target_indices, self.code2item, maxk=self.args.beam_size)
  
@@ -153,7 +290,7 @@ index cb6dbeb..ebafa20 100644
                  for k in self.args.topk_list:
                      recall = recall_at_k(pos_index, k).mean().item()
                      ndcg = ndcg_at_k(pos_index, k).mean().item()
-@@ -600,6 +640,7 @@ class Trainer(object):
+@@ -600,6 +740,7 @@ class Trainer(object):
          avg_recalls = {k: sum(v) / len(v) for k, v in recalls.items()}
          avg_ndcgs = {k: sum(v) / len(v) for k, v in ndcgs.items()}
  
@@ -161,7 +298,7 @@ index cb6dbeb..ebafa20 100644
          return avg_recalls, avg_ndcgs
  
      def finetune_evaluate(self, dataloader):
-@@ -607,6 +648,7 @@ class Trainer(object):
+@@ -607,6 +748,7 @@ class Trainer(object):
  
          recalls = {'Recall@' + str(k): [] for k in self.args.topk_list}
          ndcgs = {'NDCG@' + str(k): [] for k in self.args.topk_list}
@@ -169,7 +306,7 @@ index cb6dbeb..ebafa20 100644
  
          with torch.no_grad():
              for batch in dataloader:
-@@ -622,7 +664,7 @@ class Trainer(object):
+@@ -622,7 +764,7 @@ class Trainer(object):
  
                  history_indices, target_indices = self.reverse_sequence(partial_history_indices, target_indices, batch_size, max_len, attention_mask_flatten)
  
@@ -178,7 +315,7 @@ index cb6dbeb..ebafa20 100644
  
                  preds = preds[:, 1:]  # Exclude the start token
                  preds = preds.reshape(history_indices.shape[0], self.args.beam_size, -1)  # Reshape to (batch_size, beam_size, seq_len)
-@@ -632,6 +674,11 @@ class Trainer(object):
+@@ -632,6 +774,11 @@ class Trainer(object):
                  else:
                      pos_index = calculate_pos_index_with_collision_weight(preds, target_indices, self.code2item, maxk=self.args.beam_size)
  
@@ -190,7 +327,7 @@ index cb6dbeb..ebafa20 100644
                  for k in self.args.topk_list:
                      recall = recall_at_k(pos_index, k).mean().item()
                      ndcg = ndcg_at_k(pos_index, k).mean().item()
-@@ -642,8 +689,34 @@ class Trainer(object):
+@@ -642,14 +789,50 @@ class Trainer(object):
          avg_recalls = {k: sum(v) / len(v) for k, v in recalls.items()}
          avg_ndcgs = {k: sum(v) / len(v) for k, v in ndcgs.items()}
  
@@ -211,6 +348,8 @@ index cb6dbeb..ebafa20 100644
 +        self.rec_optimizer = build_optimizer(self.rec_model, self.args.rec_learner, self.args.finetune_rec_lr, self.args.weight_decay, self.args.device)
 +        self.rec_scheduler = get_scheduler(self.rec_optimizer, self.args.rec_lr_scheduler_type, self.args.rec_warmup_epochs, len(self.train_dataset), self.args.batch_size, 100, self.args.cycle)
 +        self.generate_code()
++        if self.args.con_weight > 0:
++            self.setup_contrastive()
 +        for epoch in range(self.args.fixed_finetune_epochs):
 +            print("\n", f"Finetune epoch {epoch} starts (fixed {self.args.fixed_finetune_epochs})")
 +            rec_loss = self.finetune_rec_epoch()
@@ -225,11 +364,45 @@ index cb6dbeb..ebafa20 100644
      def train(self):
          best_NDCG_10 = 0
          early_stop_cycle = 0
+         token_ckpt, rec_ckpt = None, None
+ 
++        if self.args.init_token_ckpt:             # project addition: continue main training from a checkpoint
++            self.token_model, self.rec_model = get_ckpt(self.token_model, self.rec_model,
++                                                        self.args.init_token_ckpt, self.args.init_rec_ckpt, self.args)
+         self.generate_code()
++        if self.args.con_eval:
++            self.refresh_item_vectors()
++            print("          [user retrieval] valid before training:", json.dumps(
++                {k: round(v, 4) for k, v in self.user_retrieval_eval(self.validation_dataloader, ('cos', 'hist')).items()}))
++            old_codes = self.codes.clone()
+ 
+         for epoch in range(self.args.epochs):
+             print("\n", f"Epoch {epoch} starts")
+@@ -658,6 +841,12 @@ class Trainer(object):
+             self.train_epoch(epoch)
+ 
+             if epoch % self.args.cycle == self.args.cycle - 1:
++                if self.args.con_eval:
++                    self.refresh_item_vectors()
++                    changed = (self.codes[1:, :3] != old_codes[1:, :3]).any(1).float().mean().item()
++                    print(f"          [code churn] items whose 3-code ID changed since start: {changed:.4f}")
++                    print(f"          [user retrieval] valid epoch {epoch}:", json.dumps(
++                        {k: round(v, 4) for k, v in self.user_retrieval_eval(self.validation_dataloader, ('cos', 'hist')).items()}))
+                 early_stop_cycle += 1
+                 avg_validation_recalls, avg_validation_ndcgs = self.evaluate(self.validation_dataloader)
+                 print(f"          Validation Metrics:")
+@@ -683,4 +872,6 @@ class Trainer(object):
+                 if early_stop_cycle >= self.args.early_stop:
+                     break
+ 
++        if self.args.skip_finetune:
++            return
+         self.finetune(token_ckpt, rec_ckpt)
 diff --git a/utils.py b/utils.py
-index 2831276..510309c 100644
+index 2831276..fe19626 100644
 --- a/utils.py
 +++ b/utils.py
-@@ -115,6 +115,16 @@ def parse_args():
+@@ -115,6 +115,25 @@ def parse_args():
  
      parser.add_argument('--topk_list', type=list, default=[5,10,20], help='List of top-k values for evaluation metrics')
      parser.add_argument('--beam_size', type=int, default=30, help='Beam size for generation')
@@ -237,6 +410,15 @@ index 2831276..510309c 100644
 +    parser.add_argument('--fixed_epochs', type=int, default=0, help='refit mode: train exactly this many main epochs (best epoch index + 1 from tuning), no validation')
 +    parser.add_argument('--fixed_finetune_epochs', type=int, default=0, help='refit mode: finetune epochs (best finetune epoch index + 1 from tuning)')
 +    parser.add_argument('--constrained', type=str2bool, default=False, help='constrained beam search: only real item codes')
++    parser.add_argument('--init_token_ckpt', type=str, default=None, help='continue main training from this tokenizer ckpt')
++    parser.add_argument('--init_rec_ckpt', type=str, default=None, help='continue main training from this recommender ckpt')
++    parser.add_argument('--skip_finetune', type=str2bool, default=False, help='stop after main training')
++    parser.add_argument('--item_head', type=str2bool, default=False, help='contrastive: trainable item head over title embeddings')
++    parser.add_argument('--item_head_lr', type=float, default=1e-3, help='learning rate of the item head')
++    parser.add_argument('--con_weight', type=float, default=0.0, help='in-region contrastive loss weight (finetune phase)')
++    parser.add_argument('--con_tau', type=float, default=0.05, help='contrastive temperature')
++    parser.add_argument('--con_hard_k', type=int, default=20, help='hard negatives (same 2-code prefix) per sample')
++    parser.add_argument('--con_eval', type=str2bool, default=False, help='per-epoch user-vector retrieval eval + save every epoch')
 +    parser.add_argument('--extra_cands', type=str, default='', help='name:dir,... of baseline top-50 dumps')
 +    parser.add_argument('--cand_out', type=str, default='', help='dump_candidates.py output dir')
 +    parser.add_argument('--pairs_csv', type=str, default='data/pairs.csv', help='raw MicroLens pairs (user,item,timestamp ms)')
@@ -246,7 +428,7 @@ index 2831276..510309c 100644
  
      parser.add_argument("--token_model_path", type=str, default="models/pretrained/best_collision_model.pth", help="Pretrained RQ-VAE checkpoint.")
      parser.add_argument("--rec_model_path", type=str, default="", help="Optional pretrained recommender checkpoint.")
-@@ -134,6 +144,7 @@ def parse_args():
+@@ -134,6 +153,7 @@ def parse_args():
      parser.add_argument('--factor', type=float, default=1.0, help='kl loss temperature')
  
      parser.add_argument('--loss', type=str, default='kl', help='kl or dpo loss')
@@ -254,7 +436,7 @@ index 2831276..510309c 100644
  
  
  
-@@ -215,7 +226,7 @@ def build_model(args, config):
+@@ -215,7 +235,7 @@ def build_model(args, config):
      rec_model = TIGER(config)
  
      if os.path.exists(args.token_model_path):
@@ -263,7 +445,7 @@ index 2831276..510309c 100644
  
          token_model.load_state_dict(checkpoint['state_dict'])
          print(f"Loaded pre-trained token model from {args.token_model_path}")
-@@ -223,7 +234,7 @@ def build_model(args, config):
+@@ -223,7 +243,7 @@ def build_model(args, config):
              layer.initted = True
  
      if os.path.exists(args.rec_model_path):
@@ -272,7 +454,7 @@ index 2831276..510309c 100644
          rec_model.load_state_dict(checkpoint['state_dict'])
          print(f"Loaded pre-trained recommendation model from {args.rec_model_path}")
  
-@@ -231,7 +242,7 @@ def build_model(args, config):
+@@ -231,7 +251,7 @@ def build_model(args, config):
  
  def get_ckpt(token_model, rec_model, token_ckpt, rec_ckpt, args):
      if token_ckpt is not None and os.path.exists(token_ckpt):
@@ -281,7 +463,7 @@ index 2831276..510309c 100644
  
          token_model.load_state_dict(checkpoint['state_dict'])
          print(f"Loaded pre-trained token model from {token_ckpt}")
-@@ -239,7 +250,7 @@ def get_ckpt(token_model, rec_model, token_ckpt, rec_ckpt, args):
+@@ -239,7 +259,7 @@ def get_ckpt(token_model, rec_model, token_ckpt, rec_ckpt, args):
              layer.initted = True
  
      if rec_ckpt is not None and os.path.exists(rec_ckpt):
@@ -290,7 +472,7 @@ index 2831276..510309c 100644
          rec_model.load_state_dict(checkpoint['state_dict'])
          print(f"Loaded pre-trained recommendation model from {rec_ckpt}")
  
-@@ -463,3 +474,67 @@ def save_ckpt(token_model, rec_model, token_optimizer, rec_optimizer, args, epoc
+@@ -463,3 +483,67 @@ def save_ckpt(token_model, rec_model, token_optimizer, rec_optimizer, args, epoc
      torch.save(rec_state, rec_ckpt_path, pickle_protocol=4)
  
      return token_ckpt_path, rec_ckpt_path

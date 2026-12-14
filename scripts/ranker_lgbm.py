@@ -18,11 +18,13 @@ KS = [10, 20]
 
 GROUPS = {'gen': ['beam_rank', 'l1_rank', 'l2_rank'],
           'pop': ['pop_1h', 'pop_6h', 'pop_24h', 'pop_total', 'pop_1h_rel', 'age_h'],
-          'user': ['d_user'],
+          'user': ['d_user', 'cos_user'],
           'content': ['d_last', 'd_hist'],
-          'seq': ['sasrec_rank', 'hybrid_rank']}
+          'seq': ['sasrec_rank', 'hybrid_rank'],
+          'twotower': ['twotower_rank']}           # content two-tower channel (control for the item head)
 ABLATIONS = {'full': [], 'no_gen': ['gen'], 'no_pop': ['pop'], 'no_user': ['user'],
-             'no_user_content': ['user', 'content'], 'no_seq': ['seq'], 'no_gen_user': ['gen', 'user']}
+             'no_user_content': ['user', 'content'], 'no_seq': ['seq'], 'no_gen_user': ['gen', 'user'],
+             'no_twotower': ['twotower'], 'no_user_twotower': ['user', 'twotower']}
 
 
 def load(split):
@@ -71,7 +73,8 @@ def keep(name, rep):
 
 # reference: simple orderings of the same candidate set
 for nm, col, sign in [('order_by_beam', 'beam_rank', 1), ('order_by_pop1h', 'pop_1h', -1),
-                      ('order_by_sasrec', 'sasrec_rank', 1), ('order_by_hybrid', 'hybrid_rank', 1)]:
+                      ('order_by_sasrec', 'sasrec_rank', 1), ('order_by_hybrid', 'hybrid_rank', 1),
+                      ('order_by_twotower', 'twotower_rank', 1)]:
     if col not in names:
         continue
     i = names.index(col)

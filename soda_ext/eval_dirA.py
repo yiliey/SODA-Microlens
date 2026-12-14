@@ -11,7 +11,10 @@ Variants (all share the same beams, computed once per batch):
   H<f>_<s>          hybrid: keep the beam list, but give a fraction f of the top-K slots (at the end)
                     to UNSEEN items (no training interactions) from the same regions, ranked by <s>
 Scorers <s> for items inside the region (all in the tokenizer latent space z):
-  u     SODA user vector (MLP over mean-pooled encoder states)          <- the thing we test
+  u     SODA user vector (MLP over mean-pooled encoder states), -squared L2 <- the thing we test
+  ucos  same vector, cosine similarity (the contrastive loss trains cosine)
+G_<s>               user vector alone, ranked over ALL items
+HG0.2_<s>           beam list, 20% of slots = closest UNSEEN items over the whole catalogue
   last  content similarity to the user's most recent item               <- simple content baseline
   hist  similarity to the mean of the user's history items              <- simple content baseline
   rand  random order inside the region                                  <- "region only" control
@@ -28,6 +31,7 @@ from utils import *
 from trainer import Trainer
 import time as _time
 from popularity import HourlyPop
+from contrastive import score_items, user_space_item_vectors
 
 KS = [10, 20]
 L_PREFIX, N_PREFIX = 2, 5
@@ -43,6 +47,11 @@ def first_distinct(bp, P):
     dup = ((bp[:, :, None] == bp[:, None, :]) & earlier).any(-1)                 # seen at an earlier beam
     first = ~dup
     return first & (first.long().cumsum(1) <= P)
+
+
+def topk_finite(score, k):
+    top = score.topk(k, 1)
+    return torch.where(torch.isfinite(top.values), top.indices, torch.zeros_like(top.indices))
 
 
 def rank_in(lists, target):
@@ -92,6 +101,8 @@ def main():
     with torch.no_grad():
         embs = torch.tensor(tr.item_dataset.embeddings, dtype=torch.float32, device=dev)
         Z = tr.token_model.encoder(embs)                       # item vectors in the tokenizer latent space
+    Zu, has_head = user_space_item_vectors(args.finetune_rec_ckpt, embs, Z, dev)   # scored against the user vector
+    print(f"user-vector item side: {'trained item head' if has_head else 'tokenizer encoder (frozen)'}")
     text = pd.read_parquet(os.path.join(args.inter_path, 'item_text.parquet')).sort_values('item_id')
     seen = torch.zeros(codes.shape[0], dtype=torch.bool, device=dev)
     seen[1:] = torch.tensor(text[args.seen_col].values.astype(bool), device=dev)
@@ -143,11 +154,19 @@ def main():
                 u = tr.rec_model.mlp_layers((enc * m).sum(1) / m.sum(1).clamp(min=1e-9))
                 hmask = (history_idx > 0).float().unsqueeze(-1)
                 hist_mean = (Z[history_idx] * hmask).sum(1) / hmask.sum(1).clamp(min=1)
-                scores = {'u': -torch.cdist(u, Z) ** 2,
+                scores = {'u': -torch.cdist(u, Zu) ** 2,
+                          'ucos': score_items(u, Zu, 'cos'),
                           'last': -torch.cdist(Z[history_idx[:, -1]], Z) ** 2,
                           'hist': -torch.cdist(hist_mean, Z) ** 2,
                           'rand': torch.rand(B, Z.shape[0], device=dev, generator=g)}
 
+                # user vector alone over ALL items, and hybrid slots filled with the closest UNSEEN items globally
+                for sname in ('u', 'ucos'):
+                    sc_all = scores[sname].clone(); sc_all[:, 0] = -float('inf')
+                    put(f'G_{sname}', {k: sc_all.topk(k, 1).indices for k in KS}, tgt)
+                    g_new = topk_finite(sc_all.masked_fill(seen[None, :], -float('inf')), max(KS))
+                    put(f'HG0.2_{sname}', {k: torch.cat([beam_items[:, :k - int(round(0.2 * k))],
+                                                         g_new[:, :int(round(0.2 * k))]], 1) for k in KS}, tgt)
                 for sname, sc in scores.items():
                     region = sc.masked_fill(~cand, -float('inf'))
                     top = region.topk(max(KS), 1)
