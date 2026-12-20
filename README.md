@@ -177,28 +177,37 @@ exact working tree from upstream plus our patch.
 
 ## How to run
 
+Setup: `pip install -r requirements.txt && ./setup_soda.sh SODA`. Data: MicroLens-100K pairs, English titles and `extracted_modality_features.zip` from https://recsys.westlake.edu.cn/, placed in `data/microlens100k/`.
+
+**1. Time split and title + cover-image features**
+
 ```bash
-pip install -r requirements.txt
-./setup_soda.sh SODA
-# 1. data: MicroLens-100K pairs + English titles (+ extracted_modality_features.zip for cover images)
-#    from https://recsys.westlake.edu.cn/ into data/microlens100k/
 python scripts/prep_microlens.py --pairs data/microlens100k/MicroLens-100k_pairs.csv \
-  --titles data/microlens100k/MicroLens-100k_title_en.csv --out data/microlens100k/soda_time --protocol time
-# 2. on the GPU box (see remote/)
-./remote/run_ml_tokenizer.sh title
-./remote/run_ml_tune.sh soda_title title 2025                       # SODA, title only
-./remote/run_con.sh head_k0 1.0 15 --rec_warmup_epochs 1 --finetune_early_stop 1000 \
-  --item_head True --con_hard_k 0                                    # trainable item head
-python scripts/baselines_seq.py --data SODA/data/soda_time --model hybrid --out results/bl_hybrid_time
-./remote/run_rank_ckpt.sh head <token_ckpt> <rec_ckpt> sasrec:../results/bl_sasrec_time,hybrid:../results/bl_hybrid_time
-# 3. multimodal: build title+image embeddings, then tokenizer -> SODA -> item head -> ranking
+  --titles data/microlens100k/MicroLens-100k_title_en.csv \
+  --out data/microlens100k/soda_time --protocol time
 python scripts/build_mm_features.py --feat_dir <unzipped features> --data SODA/data/soda_time
+```
+
+**2. Train the tokenizer, SODA and the item head** (GPU; the sequential recall channels are trained first, and the hybrid two-tower is pruned later in step 3)
+
+```bash
+python scripts/baselines_seq.py --data SODA/data/soda_time --model sasrec --out results/bl_sasrec_time
+python scripts/baselines_seq.py --data SODA/data/soda_time --model hybrid --out results/bl_hybrid_time
 ./remote/run_mm_full.sh && ./remote/run_mm_after.sh
-# 4. business metrics, onboarding delay, latency budget, serving demo for the three systems
-./remote/run_extra.sh
-# 5. recall-channel analysis and the final 5-channel ranking (CPU only)
-python scripts/channel_analysis.py --cand_dir results/cands_mm_head --mode coverage --out results/channel_coverage.json
-./remote/run_lean.sh
+```
+
+**3. Multi-channel recall, 5-channel LightGBM ranking, business metrics and latency**
+
+```bash
+./remote/run_extra.sh     # candidates, latency budget, serving demo (GPU)
+./remote/run_lean.sh      # 5-channel ranking, ablations, onboarding delay, business metrics (CPU)
+```
+
+**4. Recall-channel analysis** (CPU)
+
+```bash
+python scripts/channel_analysis.py --cand_dir results/cands_mm_head --mode coverage \
+  --out results/channel_coverage.json
 ```
 
 The data is not included: the MicroLens license forbids redistribution.
