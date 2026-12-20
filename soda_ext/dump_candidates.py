@@ -77,7 +77,7 @@ def main():
             assert (z['targets'] == dfs[sp].target.values).all(), f'{nm}: row order mismatch'
             tops[sp] = torch.tensor(z['top'])
         extras.append((nm, tops))
-    feat_names = FEATS + [f'{nm}_rank' for nm, _ in extras]
+    feat_names = FEATS + [f'{nm}_rank' for nm, _ in extras] + ['ch_user', 'ch_other']   # ch_*: provenance, not ranker features
     N_EXTRA = 30
     M = args.beam_size + sum(k for _, k in CH) + N_EXTRA * len(extras)
 
@@ -146,8 +146,15 @@ def main():
                     'region_new': (-d_u).masked_fill(~unseen_ok | ~cand2, ninf),
                     'user_new': cos_u.masked_fill(~unseen_ok, ninf),
                 }
-                parts = [beam_items] + [topk_items(chans[name].index_fill(1, torch.tensor([0], device=dev), ninf), k)
-                                        for name, k in CH] + extra_parts
+                ch_tops = [topk_items(chans[name].index_fill(1, torch.tensor([0], device=dev), ninf), k) for name, k in CH]
+                parts = [beam_items] + ch_tops + extra_parts
+                # provenance: did the candidate come from a user-vector channel, and/or from any other channel?
+                ch_user = torch.zeros(B, N1, device=dev); ch_other = torch.zeros(B, N1, device=dev)
+                for (name, _), t in zip(CH, ch_tops):
+                    (ch_user if name in ('region_new', 'user_new') else ch_other).scatter_(1, t, 1.0)
+                for t in [beam_items] + extra_parts:
+                    ch_other.scatter_(1, t, 1.0)
+                dense += [ch_user, ch_other]
                 cand = torch.cat(parts, 1)                             # (B, M)
                 cand, _ = cand.sort(1)
                 dup = torch.zeros_like(cand, dtype=torch.bool); dup[:, 1:] = cand[:, 1:] == cand[:, :-1]
